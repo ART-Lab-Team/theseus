@@ -24,6 +24,20 @@
 #   will run and store results under ./theseus_docker_${PYTHON_VERSION}
 # -----------------
 
+# Get architecture
+ARCH=$(uname -m)
+if [[ $ARCH == "x86_64" ]]; then
+    CMAKE_URL="https://github.com/Kitware/CMake/releases/download/v3.28.3/cmake-3.28.3-linux-x86_64.sh"
+    MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-py311_23.5.2-0-Linux-x86_64.sh"
+    WHEEL_ARCH="x86_64"
+elif [[ $ARCH == "aarch64" ]]; then
+    CMAKE_URL="https://github.com/Kitware/CMake/releases/download/v3.28.3/cmake-3.28.3-linux-aarch64.sh"
+    MINICONDA_URL="https://repo.anaconda.com/miniconda/Miniconda3-py311_23.5.2-0-Linux-aarch64.sh"
+    WHEEL_ARCH="aarch64"
+else
+    die "Unsupported architecture: $ARCH"
+fi
+
 # Ensure that 3-7 arguments 
 # (ROOT_DIR, COMMIT, CUDA_VERSION, optional: THESEUS_VERSION, INCLUDE_LABS, NIGHTLY, PYTHON_VERSION) are provided.
 die () {
@@ -37,7 +51,7 @@ CUDA_VERSION=$3
 TH_VERSION=${4:-${COMMIT}}
 INCLUDE_LABS=${5:-0}
 NIGHTLY=${6:-0}
-PY_VER=${7:-3.10}
+PY_VER=${7:-3.11}
 
 if [[ ${INCLUDE_LABS} != 0 ]]
 then
@@ -66,11 +80,18 @@ CUDA_VERSION_IS_SUPPORTED=$(echo "cpu ${SUPPORTED_CUDA_VERSIONS}" | grep -w ${CU
 
 CUDA_SUFFIX=$(echo ${CUDA_VERSION} | sed 's/[.]//g')
 
-TORCH_VERSION='"torch>=2.0.0"'
+TORCH_VERSION='"torch==2.7"'
 if [[ ${CUDA_VERSION} == "cpu" ]]
 then 
     DEVICE_TAG=cpu
-    IMAGE_NAME="pytorch/manylinux-cuda102"
+    if [[ $ARCH == "x86_64" ]]; then
+        IMAGE_NAME="pytorch/manylinux2_28-builder:cpu-main"
+    elif [[ $ARCH == "aarch64" ]]; then
+    
+        IMAGE_NAME="pytorch/manylinux2_28_aarch64-builder:cpu-aarch64-main"
+    else
+        die "Unsupported architecture for Docker image: $ARCH"
+    fi
     ENABLE_CUDA=0
     BASPACHO_CUDA_ARGS="-DBASPACHO_USE_CUBLAS=0"
 else
@@ -103,26 +124,30 @@ for PYTHON_VERSION in ${PY_VER}; do
     FROM ${IMAGE_NAME}
 
     # --- Install baspacho dependencies (cmake, BLAS)
-    RUN wget --quiet https://github.com/Kitware/CMake/releases/download/v3.24.2/cmake-3.24.2-linux-x86_64.sh -O ~/cmake3.24.sh
-    RUN mkdir /opt/cmake3.24
-    RUN /bin/bash ~/cmake3.24.sh --prefix=/opt/cmake3.24 --skip-license
-    RUN yum makecache
-    RUN yum -y install openblas-static
+    RUN wget --quiet ${CMAKE_URL} -O ~/cmake3.28.sh
+    RUN mkdir /opt/cmake3.28
+    RUN /bin/bash ~/cmake3.28.sh --prefix=/opt/cmake3.28 --skip-license
+    RUN yum-config-manager --save --setopt=ius.skip_if_unavailable=true || true
+    RUN dnf config-manager --set-enabled powertools || dnf config-manager --set-enabled crb || yum-config-manager --enable PowerTools || true
+    RUN yum makecache --disablerepo=ius
+    RUN yum -y install openblas-static lapack-static
 
     # --- Install baspacho
     RUN git clone https://github.com/facebookresearch/baspacho.git
     WORKDIR baspacho
+    RUN git checkout b7f78dfcc59d26d6539bd31435a2170329d26b0b
     # Note: to use static BLAS the option is really BLA_STATIC (https://cmake.org/cmake/help/latest/module/FindBLAS.html)
-    RUN /opt/cmake3.24/bin/cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBLA_STATIC=ON \
+    RUN /opt/cmake3.28/bin/cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DBLA_STATIC=ON \
         ${BASPACHO_CUDA_ARGS} \
         -DBUILD_SHARED_LIBS=OFF \
         -DBASPACHO_BUILD_TESTS=OFF -DBASPACHO_BUILD_EXAMPLES=OFF
-    RUN /opt/cmake3.24/bin/cmake --build build -- -j16
+    RUN /opt/cmake3.28/bin/cmake --build build -- -j16
     WORKDIR ..
 
     # --- Install conda and environment
     ENV CONDA_DIR /opt/conda
-    RUN wget --quiet https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh -O ~/miniconda.sh && \
+    RUN rm -rf /opt/conda && \
+        wget --quiet ${MINICONDA_URL} -O ~/miniconda.sh && \
         /bin/bash ~/miniconda.sh -b -p /opt/conda
     ENV PATH \$CONDA_DIR/bin:\$PATH
     RUN conda create --name theseus python=${PYTHON_VERSION}
@@ -142,6 +167,11 @@ for PYTHON_VERSION in ${PY_VER}; do
     RUN git fetch --all --tags
     RUN ${GIT_CMD}
     RUN git log -n 1
+
+    ENV CXXFLAGS="-D_GLIBCXX_USE_CXX11_ABI=1 ${CXXFLAGS}"
+    ENV CFLAGS="-D_GLIBCXX_USE_CXX11_ABI=1 ${CFLAGS}"
+    ENV FORCE_CXX11_ABI=1
+
     CMD BASPACHO_ROOT_DIR=/baspacho \
         THESEUS_FORCE_CUDA=${ENABLE_CUDA} \
         TORCH_CUDA_ARCH_LIST='${TORCH_CUDA_ARCH_LIST}' \
@@ -154,12 +184,12 @@ for PYTHON_VERSION in ${PY_VER}; do
     cd ${DOCKER_DIR}
     echo $(pwd)
     DOCKER_NAME=theseus_${PYTHON_VERSION}
-    sudo docker build -t "${DOCKER_NAME}_img" .
-    sudo docker run --name ${DOCKER_NAME} ${DOCKER_NAME}_img
+    docker build -t "${DOCKER_NAME}_img" .
+    docker run --name ${DOCKER_NAME} ${DOCKER_NAME}_img
 
     # Copy the wheel to host
     CP_STR="cp"$(echo ${PYTHON_VERSION} | sed 's/[.]//g')
-    DOCKER_WHL="theseus/dist/${WHL_NAME}-${TH_VERSION}-${CP_STR}-${CP_STR}-linux_x86_64.whl"
+    DOCKER_WHL="theseus/dist/${WHL_NAME}-${TH_VERSION}-${CP_STR}-${CP_STR}-linux_${WHEEL_ARCH}.whl"
     if [[ ${CUDA_VERSION} == "11.8" ]]
     then
         PLUS_CU_TAG=""  # 11.8 will be the pypi version, so don't add +cu118
@@ -167,10 +197,11 @@ for PYTHON_VERSION in ${PY_VER}; do
         PLUS_CU_TAG="+${DEVICE_TAG}"
     fi
     # The host wheel adds the cuda information, and the manylinux name tag
-    HOST_WHL="${WHL_NAME}-${TH_VERSION}${PLUS_CU_TAG}-${CP_STR}-${CP_STR}-manylinux_2_17_x86_64.whl"
+    HOST_WHL="${WHL_NAME}-${TH_VERSION}${PLUS_CU_TAG}-${CP_STR}-${CP_STR}-manylinux_2_17_${WHEEL_ARCH}.whl"
+    echo "Copying wheel from container to host: ${DOCKER_DIR}/${HOST_WHL}"
 
-    sudo docker cp "${DOCKER_NAME}:theseus/dist/${TAR_NAME}-${TH_VERSION}.tar.gz" "${TAR_NAME}-${TH_VERSION}.tar.gz"
-    sudo docker cp "${DOCKER_NAME}:${DOCKER_WHL}" ${HOST_WHL}
-    sudo docker rm ${DOCKER_NAME}
-    sudo docker image rm "${DOCKER_NAME}_img"
+    docker cp "${DOCKER_NAME}:theseus/dist/${TAR_NAME}-${TH_VERSION}.tar.gz" "${TAR_NAME}-${TH_VERSION}.tar.gz"
+    docker cp "${DOCKER_NAME}:${DOCKER_WHL}" ${HOST_WHL}
+    docker rm ${DOCKER_NAME}
+    docker image rm "${DOCKER_NAME}_img"
 done
